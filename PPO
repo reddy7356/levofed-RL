@@ -1,0 +1,190 @@
+import gymnasium as gym
+from gymnasium import spaces
+import numpy as np
+import matplotlib.pyplot as plt
+from stable_baselines3 import PPO
+
+# --- 1. Physiological Simulation Constants ---
+# Define the goals
+TARGET_MAP = 70.0          # The ideal Mean Arterial Pressure (mmHg)
+MAP_SAFE_LOW = 65.0        # Lower boundary of safe zone
+MAP_SAFE_HIGH = 75.0       # Upper boundary of safe zone
+
+# Infusion pump hardware limits (mcg/min)
+MIN_DOSE = 0.0
+MAX_DOSE = 40.0
+DOSE_STEP_SIZE = 2.0       # How much the dose changes per "Increase/Decrease" action
+
+# Simulated Patient Physiology Parameters
+# (These are approximate values to create a responsive simulation)
+INITIAL_PATIENT_MAP = 50.0  # Patient starts hypotensive
+BASE_MAP_NO_DRUG = 45.0     # The patient's MAP if receiving zero drug
+DRUG_SENSITIVITY = 25.0     # How strongly they react to norepinephrine
+SATURATION_POINT = 20.0     # Dose where the drug effect starts leveling off
+DECAY_RATE = 0.8            # How fast previous MAP affects current MAP (0-1)
+NOISE_LEVEL = 1.5           # Random physiological fluctuation magnitude
+
+class NorepinephrineEnv(gym.Env):
+    """
+    A custom simulation environment for an ICU patient requiring
+    norepinephrine to maintain blood pressure.
+    """
+    def __init__(self):
+        super(NorepinephrineEnv, self).__init__()
+
+        # --- DEFINE ACTION SPACE ---
+        # Discrete(3): 0=Decrease Dose, 1=Do Nothing, 2=Increase Dose
+        self.action_space = spaces.Discrete(3)
+
+        # --- DEFINE OBSERVATION SPACE (State) ---
+        # The agent needs to know: [Current MAP, Current Dose Rate]
+        # We define reasonable min/max bounds for these values for normalization
+        low_bounds = np.array([20.0, MIN_DOSE], dtype=np.float32)
+        high_bounds = np.array([160.0, MAX_DOSE], dtype=np.float32)
+        self.observation_space = spaces.Box(low=low_bounds, high=high_bounds, dtype=np.float32)
+
+        # Internal state initialization
+        self.current_map = INITIAL_PATIENT_MAP
+        self.current_dose = 0.0
+        self.steps_taken = 0
+        self.max_episode_steps = 200 # One episode lasts 200 time steps (e.g., minutes)
+
+    def reset(self, seed=None, options=None):
+        """Resets the patient simulation to the beginning state."""
+        super().reset(seed=seed)
+        # Reset patient to hypotensive state with slight random variation
+        self.current_map = INITIAL_PATIENT_MAP + self.np_random.uniform(-3, 3)
+        self.current_dose = 0.0
+        self.steps_taken = 0
+        
+        obs = np.array([self.current_map, self.current_dose], dtype=np.float32)
+        info = {}
+        return obs, info
+
+    def step(self, action):
+        """The core logic: Agent takes action -> Environment updates -> New State & Reward returned"""
+        self.steps_taken += 1
+
+        # --- 1. Execute Action on the Pump ---
+        if action == 0: # Decrease
+            self.current_dose = max(MIN_DOSE, self.current_dose - DOSE_STEP_SIZE)
+        elif action == 1: # Do Nothing
+            pass
+        elif action == 2: # Increase
+            self.current_dose = min(MAX_DOSE, self.current_dose + DOSE_STEP_SIZE)
+
+        # --- 2. Simulate Patient Physiological Response ---
+        # Calculate drug effect using a sigmoid curve (diminishing returns at high doses)
+        drug_effect = (self.current_dose / (self.current_dose + SATURATION_POINT)) * DRUG_SENSITIVITY
+        
+        # Add random noise
+        physiological_noise = self.np_random.normal(0, NOISE_LEVEL)
+
+        # Update MAP based on autoregressive model (current depends on past + drug + noise)
+        new_map = (DECAY_RATE * self.current_map) + \
+                  ((1 - DECAY_RATE) * BASE_MAP_NO_DRUG) + \
+                  drug_effect + \
+                  physiological_noise
+        
+        # Clip MAP to realistic physiological bounds so it doesn't go negative or infinitely high
+        self.current_map = np.clip(new_map, 20.0, 160.0)
+
+        # --- 3. Calculate Reward (Crucial Step) ---
+        reward = 0.0
+        
+        # Is the patient in the safe target range (65-75)?
+        if MAP_SAFE_LOW <= self.current_map <= MAP_SAFE_HIGH:
+            # High reward for being in range. Higher reward if exactly on target 70.
+            reward += 10.0 - abs(self.current_map - TARGET_MAP) * 0.5
+        else:
+            # Penalty proportional to how far outside the safe range they are.
+            # Hypotension penalty
+            if self.current_map < MAP_SAFE_LOW:
+                 # Heavier penalty for severe hypotension
+                 reward -= (MAP_SAFE_LOW - self.current_map) * 1.5
+            # Hypertension penalty
+            elif self.current_map > MAP_SAFE_HIGH:
+                 reward -= (self.current_map - MAP_SAFE_HIGH) * 1.0
+
+        # --- 4. Check termination conditions ---
+        terminated = False
+        truncated = self.steps_taken >= self.max_episode_steps
+
+        # --- 5. Return transition ---
+        obs = np.array([self.current_map, self.current_dose], dtype=np.float32)
+        info = {"map": self.current_map, "dose": self.current_dose}
+        
+        return obs, reward, terminated, truncated, info
+
+# =========================================
+# Main Execution Loop (Training and Testing)
+# =========================================
+if __name__ == "__main__":
+    # 1. Initialize the custom environment
+    env = NorepinephrineEnv()
+
+    # 2. Define the PPO Agent
+    # "MlpPolicy" means Multi-Layer Perceptron (a standard neural network suitable for simple vector states)
+    model = PPO("MlpPolicy", 
+                env, 
+                verbose=1, 
+                learning_rate=0.0005, 
+                batch_size=64,
+                gamma=0.95) # Discount factor for future rewards
+
+    print("\n--- Starting Training (this may take a minute) ---")
+    # Train for 60,000 timesteps. In a real project, this might be millions.
+    model.learn(total_timesteps=60000)
+    print("--- Training Finished ---")
+
+    # 3. Test the trained agent
+    print("\n--- Testing the trained policy in a new episode ---")
+    obs, _ = env.reset()
+    
+    # Arrays to store data for ploting
+    history_map = []
+    history_dose = []
+    
+    done = False
+    while not done:
+        # The agent predicts the best action given the current observation
+        action, _ = model.predict(obs, deterministic=True)
+        
+        # Apply the action to the environment
+        obs, reward, terminated, truncated, info = env.step(action)
+        
+        # Record history
+        history_map.append(info["map"])
+        history_dose.append(info["dose"])
+        
+        done = terminated or truncated
+
+    # 4. Visualize the Results
+    steps = np.arange(len(history_map))
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 10), sharex=True)
+
+    # Plot 1: Patient Blood Pressure
+    ax1.set_title("Patient Status: Mean Arterial Pressure (MAP)")
+    ax1.plot(steps, history_map, color='blue', linewidth=2, label='Actual MAP')
+    ax1.axhline(y=TARGET_MAP, color='green', linestyle='--', alpha=0.7, label='Target (70 mmHg)')
+    # Shade the safe zone
+    ax1.fill_between(steps, MAP_SAFE_LOW, MAP_SAFE_HIGH, color='green', alpha=0.15, label='Safe Zone (65-75)')
+    ax1.set_ylabel("MAP (mmHg)")
+    ax1.legend(loc='upper right')
+    ax1.grid(True, alpha=0.3)
+
+    # Plot 2: Agent Controller Action (Dose)
+    ax2.set_title("RL Agent Action: Norepinephrine Dose")
+    ax2.plot(steps, history_dose, color='red', linewidth=2, label='Infusion Rate')
+    ax2.set_ylabel("Dose (mcg/min)")
+    ax2.set_xlabel("Time Steps (e.g., minutes)")
+    ax2.legend(loc='upper right')
+    ax2.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    print("Generating plot...")
+    # Save the figure automatically to the current directory
+    save_path = "levofed_RL_inference_results.png"
+    plt.savefig(save_path)
+    print(f"Plot saved to: {save_path}")
+    plt.show()
